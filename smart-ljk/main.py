@@ -4,6 +4,9 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
 from pathlib import Path
+from openpyxl import Workbook
+from openpyxl.styles import Font,PatternFill,Alignment
+from openpyxl.utils import get_column_letter
 import json,csv,io,os,uuid
 from database import init_db,db
 from auth import verify_user,seed_admin,hash_password
@@ -16,10 +19,10 @@ app.add_middleware(SessionMiddleware,secret_key=os.getenv("SESSION_SECRET","chan
 app.mount("/static",StaticFiles(directory=BASE/"static"),name="static")
 templates=Jinja2Templates(directory=BASE/"templates")
 @app.on_event("startup")
-def startup(): init_db();seed_admin()
+def startup():init_db();seed_admin()
 def user(request):
  u=request.session.get("user")
- if not u: raise HTTPException(401,"Silakan login.")
+ if not u:raise HTTPException(401,"Silakan login.")
  return u
 def admin(request):
  u=user(request)
@@ -70,30 +73,61 @@ def questions(i:int,p:dict,u=Depends(user)):
 def add_user(x:UserIn,u=Depends(admin)):
  if x.role not in ("admin","guru"):raise HTTPException(400,"Role tidak valid.")
  db("INSERT INTO users(username,password_hash,role) VALUES(?,?,?)",(x.username,hash_password(x.password),x.role));return {"message":"Akun dibuat"}
-@app.post("/api/scan/{i}")
-async def scan(i:int,file:UploadFile=File(...),u=Depends(user)):
- if not file.filename.lower().endswith((".png",".jpg",".jpeg",".bmp",".tif",".tiff")):raise HTTPException(400,"Gunakan gambar PNG/JPG/TIFF. Konversi PDF per halaman.")
- raw=await file.read()
- if len(raw)>12*1024*1024:raise HTTPException(413,"Maksimal 12 MB.")
+def scan_one(i,file,raw):
  e=exam_data(i);p=BASE/"uploads"/(uuid.uuid4().hex+Path(file.filename).suffix.lower());p.write_bytes(raw)
  try:d=read_sheet(str(p),e["template_json"],e["sensitivity"])
- except Exception as ex:p.unlink(missing_ok=True);raise HTTPException(422,"OMR gagal: "+str(ex))
- return {"scan_id":p.name,"detected":d,"notice":"Identitas masukkan manual; verifikasi jawaban sebelum simpan."}
+ except Exception as ex:p.unlink(missing_ok=True);return {"filename":file.filename,"ok":False,"error":str(ex)}
+ return {"filename":file.filename,"ok":True,"scan_id":p.name,"detected":d,"notice":"Identitas diisi manual; periksa hasil OMR."}
+@app.post("/api/scan/{i}")
+async def scan(i:int,file:UploadFile=File(...),u=Depends(user)):
+ if not file.filename.lower().endswith((".png",".jpg",".jpeg",".bmp",".tif",".tiff")):raise HTTPException(400,"Gunakan gambar PNG/JPG/TIFF.")
+ raw=await file.read()
+ if len(raw)>12*1024*1024:raise HTTPException(413,"Maksimal 12 MB per file.")
+ return scan_one(i,file,raw)
+@app.post("/api/scan-batch/{i}")
+async def scan_batch(i:int,files:list[UploadFile]=File(...),u=Depends(user)):
+ exam_data(i)
+ if not files:raise HTTPException(400,"Pilih minimal satu file.")
+ if len(files)>100:raise HTTPException(413,"Maksimal 100 LJK per pengiriman.")
+ output=[]
+ for index,f in enumerate(files,1):
+  if not f.filename.lower().endswith((".png",".jpg",".jpeg",".bmp",".tif",".tiff")):
+   output.append({"index":index,"filename":f.filename,"ok":False,"error":"Format file tidak didukung."});continue
+  raw=await f.read()
+  if len(raw)>12*1024*1024:
+   output.append({"index":index,"filename":f.filename,"ok":False,"error":"Ukuran melebihi 12 MB."});continue
+  item=scan_one(i,f,raw);item["index"]=index;output.append(item)
+ return {"items":output,"order":"Sesuai urutan file yang dipilih/diunggah"}
 @app.post("/api/results/{i}")
 def save(i:int,p:dict,u=Depends(user)):
  e=exam_data(i);a=p.get("answers",[])
  if len(a)!=len(e["questions"]):raise HTTPException(400,"Jumlah jawaban tidak cocok.")
- s=score_exam(e["questions"],a);sid=db("INSERT INTO students(name,nisn,class_name) VALUES(?,?,?)",(p.get("name","").strip(),p.get("nisn","").strip(),p.get("class_name","").strip()))
- rid=db("INSERT INTO results(exam_id,student_id,answers_json,score_json,total,max_score,created_by) VALUES(?,?,?,?,?,?,?)",(i,sid,json.dumps(a),json.dumps(s["details"]),s["total"],s["maximum"],u["id"]));return {"id":rid,"score":s}
+ name=str(p.get("name","")).strip()
+ if not name:raise HTTPException(400,"Nama peserta wajib diisi.")
+ s=score_exam(e["questions"],a);sid=db("INSERT INTO students(name,nisn,class_name) VALUES(?,?,?)",(name,str(p.get("nisn","")).strip(),str(p.get("class_name","")).strip()))
+ rid=db("INSERT INTO results(exam_id,student_id,answers_json,score_json,total,max_score,created_by,source_filename,upload_order) VALUES(?,?,?,?,?,?,?,?,?)",(i,sid,json.dumps(a),json.dumps(s["details"]),s["total"],s["maximum"],u["id"],p.get("source_filename",""),p.get("upload_order")));return {"id":rid,"score":s}
 @app.get("/api/results")
 def results(exam_id:int|None=None,q:str="",u=Depends(user)):
- sql="SELECT r.id,r.total,r.max_score,r.created_at,s.name,s.nisn,s.class_name,e.name exam_name,e.subject FROM results r JOIN students s ON s.id=r.student_id JOIN exams e ON e.id=r.exam_id WHERE 1=1";a=[]
+ sql="SELECT r.id,r.total,r.max_score,r.created_at,r.source_filename,r.upload_order,s.name,s.nisn,s.class_name,e.name exam_name,e.subject FROM results r JOIN students s ON s.id=r.student_id JOIN exams e ON e.id=r.exam_id WHERE 1=1";a=[]
  if exam_id:sql+=" AND e.id=?";a.append(exam_id)
  if q:sql+=" AND (s.name LIKE ? OR s.nisn LIKE ?)";a+=["%"+q+"%","%"+q+"%"]
- return db(sql+" ORDER BY r.total DESC",a)
+ return db(sql+" ORDER BY r.id ASC",a)
 @app.get("/api/export.csv")
-def export(exam_id:int|None=None,u=Depends(user)):
+def export_csv(exam_id:int|None=None,u=Depends(user)):
  rows=results(exam_id=exam_id,u=u);out=io.StringIO();w=csv.DictWriter(out,fieldnames=list(rows[0]) if rows else ["name","nisn","class_name","total"]);w.writeheader();w.writerows(rows)
  return StreamingResponse(iter([out.getvalue()]),media_type="text/csv",headers={"Content-Disposition":"attachment; filename=rekap-smart-ljk.csv"})
+@app.get("/api/export.xlsx")
+def export_xlsx(exam_id:int|None=None,u=Depends(user)):
+ rows=results(exam_id=exam_id,u=u);wb=Workbook();ws=wb.active;ws.title="Hasil Koreksi"
+ headers=["No. Urut","Nama Peserta","NISN","Kelas","Nama Ujian","Mata Pelajaran","Nama File","Nilai","Nilai Maksimal","Waktu Simpan"]
+ ws.append(headers)
+ for idx,r in enumerate(rows,1):ws.append([idx,r["name"],r["nisn"],r["class_name"],r["exam_name"],r["subject"],r["source_filename"],r["total"],r["max_score"],r["created_at"]])
+ for cell in ws[1]:
+  cell.font=Font(bold=True,color="FFFFFF");cell.fill=PatternFill("solid",fgColor="173B5E");cell.alignment=Alignment(horizontal="center")
+ ws.freeze_panes="A2";ws.auto_filter.ref=ws.dimensions
+ for col in ws.columns:
+  width=min(max(max(len(str(c.value or "")) for c in col)+2,12),34);ws.column_dimensions[get_column_letter(col[0].column)].width=width
+ data=io.BytesIO();wb.save(data);data.seek(0)
+ return StreamingResponse(data,media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",headers={"Content-Disposition":"attachment; filename=hasil-koreksi-smart-ljk.xlsx"})
 @app.get("/api/config")
 def config(u=Depends(user)):return {"school":"SMP NEGERI 1 MOJOSARI","app":"SMART LJK","roles":["admin","guru"]}
