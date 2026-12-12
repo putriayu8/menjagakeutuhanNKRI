@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+smart_ljk.db
+uploads/*
+!uploads/.gitkeep
+.pytest_cache/
